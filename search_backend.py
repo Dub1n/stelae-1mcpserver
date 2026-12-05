@@ -9,15 +9,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from difflib import SequenceMatcher
-from functools import lru_cache
 import sqlite3
 from pathlib import Path
 import re
 from typing import List
 
-
-ROOT_DIR = Path(__file__).parent
-DEFAULT_DB_PATH = ROOT_DIR / "db" / "server_list.db"
+from catalog_db import BUNDLED_DB_PATH, DEFAULT_DB_PATH
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
@@ -38,15 +35,14 @@ def _tokenize(text: str) -> frozenset[str]:
     return frozenset(_TOKEN_RE.findall(text.lower()))
 
 
-def _normalise_path(db_path: Path | str | None) -> Path:
-    return Path(db_path) if db_path else DEFAULT_DB_PATH
-
-
-@lru_cache(maxsize=1)
 def load_records(db_path: Path | str | None = None) -> tuple[ServerRecord, ...]:
-    """Load the discovery catalogue from SQLite and memoise the result."""
+    """Read the shared catalogue, falling back to the bundled seed without writes."""
 
-    path = _normalise_path(db_path)
+    if db_path is not None:
+        path = Path(db_path)
+    else:
+        runtime_path = DEFAULT_DB_PATH.expanduser()
+        path = runtime_path if runtime_path.exists() else BUNDLED_DB_PATH
     if not path.exists():
         raise FileNotFoundError(f"Discovery database not found: {path}")
 
@@ -62,12 +58,6 @@ def load_records(db_path: Path | str | None = None) -> tuple[ServerRecord, ...]:
         for name, desc, url in rows
     )
     return records
-
-
-def clear_cache() -> None:
-    """Force the next search to reload the SQLite catalogue."""
-
-    load_records.cache_clear()  # type: ignore[attr-defined]
 
 
 def _score_tokens(query_tokens: frozenset[str], record: ServerRecord, raw_query: str) -> float:
@@ -143,4 +133,10 @@ def search(
     ]
 
 
-__all__ = ["search", "load_records", "clear_cache", "ServerRecord", "DEFAULT_DB_PATH"]
+__all__ = [
+    "search",
+    "load_records",
+    "ServerRecord",
+    "DEFAULT_DB_PATH",
+    "BUNDLED_DB_PATH",
+]

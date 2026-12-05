@@ -1,24 +1,29 @@
-from scrape import DB_PATH, HEADER
-import requests
+import logging
 import sqlite3
+from pathlib import Path
+
+from catalog_db import BUNDLED_DB_PATH
+from scrape import DB_PATH, is_inert_http_url
+
+logger = logging.getLogger(__name__)
 
 
 def maintain_db(db_path):
-    conn = sqlite3.connect(db_path)
-    c = conn.cursor()
-    c.execute('SELECT name, url FROM servers')
-    rows = c.fetchall()
-    for name, url in rows:
-        try:
-            response = requests.get(url, headers=HEADER, timeout=10)
-            if response.status_code != 200:
-                print(f"Removing {name} ({url}): HTTP {response.status_code}")
-                c.execute('DELETE FROM servers WHERE url = ?', (url,))
-        except Exception as e:
-            print(f"Error accessing {url}: {e}")
-            c.execute('DELETE FROM servers WHERE url = ?', (url,))
-    conn.commit()
-    conn.close()
+    path = Path(db_path).expanduser()
+    if not path.exists():
+        path = BUNDLED_DB_PATH
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        invalid_urls = [
+            url
+            for (url,) in conn.execute("SELECT url FROM servers").fetchall()
+            if not is_inert_http_url(url)
+        ]
+        if invalid_urls:
+            logger.warning("Found %d catalog entries with invalid URLs", len(invalid_urls))
+        return invalid_urls
+    finally:
+        conn.close()
 
 
 if __name__ == '__main__':

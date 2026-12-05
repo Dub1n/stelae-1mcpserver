@@ -3,7 +3,8 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-from search_backend import clear_cache, load_records, search
+import search_backend
+from search_backend import load_records, search
 
 
 def _build_catalog(tmp_path: Path) -> Path:
@@ -35,7 +36,6 @@ def _build_catalog(tmp_path: Path) -> Path:
     finally:
         conn.close()
 
-    clear_cache()
     return db_path
 
 
@@ -65,3 +65,34 @@ def test_search_returns_fallback_when_no_match(tmp_path: Path) -> None:
     assert len(results) == 2
     # No overlap, so fallback relies on lexical similarity — still returns dicts
     assert all("name" in hit and "description" in hit for hit in results)
+
+
+def test_load_records_observes_updates_from_another_process(tmp_path: Path) -> None:
+    db_path = _build_catalog(tmp_path)
+    assert len(load_records(db_path)) == 3
+
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "INSERT INTO servers (name, description, url) VALUES (?, ?, ?)",
+            ("calendar", "Schedule calendar events", "https://example.com/calendar"),
+        )
+
+    assert {record.name for record in load_records(db_path)} == {
+        "filesystem",
+        "ripgrep",
+        "weather",
+        "calendar",
+    }
+    assert search("calendar schedule", db_path=db_path)[0]["name"] == "calendar"
+
+
+def test_missing_default_runtime_database_uses_bundled_read_only_seed(
+    tmp_path: Path, monkeypatch
+) -> None:
+    runtime_path = tmp_path / "state" / "catalog.db"
+    monkeypatch.setattr(search_backend, "DEFAULT_DB_PATH", runtime_path)
+
+    records = load_records()
+
+    assert records == load_records(search_backend.BUNDLED_DB_PATH)
+    assert not runtime_path.exists()

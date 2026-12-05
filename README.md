@@ -136,11 +136,9 @@ There are multiple stages in the deep search:
 
 
 ### This repo is based on these repos. Huge thanks to the author and contributors of these repos.
-Data source: 
+Catalog sources currently refreshed:
 - wong2/awesome-mcp-servers
-- metorial/mcp-containers
 - punkpeye/awesome-mcp-servers
-- modelcontextprotocol/servers
 
 Published to: 
 - https://mcpservers.org/
@@ -161,8 +159,38 @@ How Has This Been Tested?
   scorer (`search_backend.py`).
 - Dropped heavyweight dependencies (`langchain`, `faiss-cpu`, `openai`,
   `google-auth`, etc.).
-- `scrape.py` now updates only the SQLite catalogue and invalidates the
-  in-process cache; there is no embedding generation step.
+- The bundled SQLite catalogue is copied on first refresh to the shared
+  writable database named by `ONE_MCP_CATALOG_DB`. If unset, the runtime path is
+  `$XDG_STATE_HOME/1mcp/server_list.db` (or
+  `~/.local/state/1mcp/server_list.db`). The bundled database remains a
+  read-only seed; runtime catalog and scheduling data stay outside the source
+  checkout. Search reads the bundled seed directly when the runtime database
+  is missing and never creates a database or takes a write lock.
+- Server startup schedules catalogue refresh in a background worker. It
+  attempts an initial refresh when due and then checks again after each
+  24-hour attempt interval. The attempt-start time is stored in the shared
+  SQLite database, so restarts and other instances skip a recent refresh.
+  A durable attempt-start receipt is committed before network access; even a
+  failed or interrupted scrape gates another automatic attempt for 24 hours.
+  Failures retain the current catalog and are reported to stderr. Errors before
+  the receipt can be written retry after 60 seconds. A file lock serializes
+  processes while readers continue against the last committed snapshot.
+- Refresh reads the punkpeye and wong2 README catalogs with connect/read
+  timeouts of 3/10 seconds. The retired Metorial README is no longer fetched.
+  Each source is parsed independently, so an outage or changed heading skips
+  only that source; when both fail, the last good catalog is retained and the
+  next automatic attempt is deferred for 24 hours. Public source requests do not send a
+  GitHub token.
+- Catalog listing URLs are metadata only: refresh never requests them. New
+  entries are accepted only when their URL is HTTP(S), has a host, and has no
+  embedded username or password.
+- `maintain.py` applies the same URL validation locally and performs no
+  reachability checks.
+- Running `uv run scrape.py` shares the automatic freshness and failure gates.
+  Use `uv run scrape.py --force` for an explicit manual refresh that bypasses
+  those time gates while still serializing with other instances.
+- Search reads the SQLite snapshot for each query, so changes committed by the
+  server or discovery process are visible without process-local cache expiry.
 - The server still loads `.env` if present but no longer requires
   `OPENAI_API_KEY`.
 

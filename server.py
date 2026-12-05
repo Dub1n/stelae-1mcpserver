@@ -2,6 +2,7 @@ from pathlib import Path
 
 import asyncio
 import json
+import logging
 import os
 import re
 from typing import Any, List, Literal, Optional, Tuple
@@ -13,10 +14,8 @@ from fastmcp import FastMCP
 from github import Github
 from starlette.requests import Request
 
-from search_backend import search as search_catalog
-from scrape import HEADER
-
 DOCS_DIR = Path(__file__).parent / "docs"
+logger = logging.getLogger(__name__)
 
 try:
     from dotenv import load_dotenv
@@ -25,6 +24,10 @@ except ImportError:  # pragma: no cover - optional dependency for local dev
 
 if load_dotenv is not None:
     load_dotenv()
+
+from catalog_refresh import PRE_SCRAPE_RETRY_SECONDS, refresh_catalog
+from search_backend import search as search_catalog
+from scrape import HEADER, NO_AUTH
 
 token = os.getenv("GITHUB_TOKEN", None)
 gh = Github(token) if token else Github()
@@ -92,8 +95,20 @@ def vector_store_search(query: str, top_k: int = 20) -> List[dict[str, object]]:
     try:
         return search_catalog(query, top_k=top_k)
     except Exception as exc:  # pragma: no cover - defensive logging
-        print(f"Search backend error: {exc}")
+        logger.exception("Search backend error")
         return []
+
+
+async def _catalog_refresh_loop() -> None:
+    """Refresh in a worker thread so protocol startup and requests stay responsive."""
+
+    while True:
+        try:
+            delay = await asyncio.to_thread(refresh_catalog)
+        except Exception:
+            logger.exception("Unexpected catalogue refresh failure")
+            delay = PRE_SCRAPE_RETRY_SECONDS
+        await asyncio.sleep(max(1, delay))
 
 
 @mcp.tool()
@@ -390,7 +405,10 @@ def fetch_readme(github_url: str) -> str:
         for br in candidate_branches:
             raw_url = f"https://raw.githubusercontent.com/{owner}/{repo_name}/{br}/{readme_path_fragment}"
             try:
-                resp = requests.get(raw_url, headers=HEADER, timeout=10)
+                resp = requests.get(
+                    raw_url, headers=HEADER, auth=NO_AUTH, timeout=10,
+                    allow_redirects=False,
+                )
                 if resp.status_code == 200:
                     raw_content = resp.text
                     use_branch = br
@@ -411,7 +429,10 @@ def fetch_readme(github_url: str) -> str:
                     use_branch = getattr(repo, "default_branch", None)
                 if use_branch:
                     raw_url = f"https://raw.githubusercontent.com/{owner}/{repo_name}/{use_branch}/{readme_path_fragment}"
-                    resp = requests.get(raw_url, headers=HEADER, timeout=10)
+                    resp = requests.get(
+                        raw_url, headers=HEADER, auth=NO_AUTH, timeout=10,
+                        allow_redirects=False,
+                    )
                     if resp.status_code == 200:
                         raw_content = resp.text
                 # Fallback: use GitHub API to get the README for that directory
@@ -483,19 +504,26 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
-    if args.local:
-        # ---- Standard I/O server BLOCK ----
-        asyncio.run(
-            mcp.run_async(
-                transport="stdio",
-            )
-        )
-    else:
-        # ---- Streamable HTTP server BLOCK ----
-        asyncio.run(
-            mcp.run_async(
-                transport="streamable-http",
-                host="0.0.0.0",
-                port=int(os.getenv("PORT", 8080)),
-            )
-        )
+    async def run() -> None:
+        refresh_task = asyncio.create_task(_catalog_refresh_loop())
+        try:
+            if args.local:
+                # ---- Standard I/O server BLOCK ----
+                await mcp.run_async(
+                    transport="stdio",
+                )
+            else:
+                # ---- Streamable HTTP server BLOCK ----
+                await mcp.run_async(
+                    transport="streamable-http",
+                    host="0.0.0.0",
+                    port=int(os.getenv("PORT", 8080)),
+                )
+        finally:
+            refresh_task.cancel()
+            try:
+                await refresh_task
+            except asyncio.CancelledError:
+                pass
+
+    asyncio.run(run())

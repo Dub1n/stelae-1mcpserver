@@ -3,25 +3,27 @@ from __future__ import annotations
 import os
 import re
 import sqlite3
+from urllib.parse import urlsplit
 from pathlib import Path
+import argparse
+import logging
 
 import requests
+from requests import PreparedRequest
+from requests.auth import AuthBase
 
 try:
     from dotenv import load_dotenv
 except ImportError:  # pragma: no cover - optional helper for local dev
     load_dotenv = None
 
-from search_backend import clear_cache, DEFAULT_DB_PATH
-
 if load_dotenv is not None:
     load_dotenv()
 
-GH_TOKEN = os.getenv("GITHUB_TOKEN")
+from search_backend import DEFAULT_DB_PATH
 
 # Constants
 HEADER = {
-    "Authorization": f"Bearer {GH_TOKEN}",  # use “token” scheme for PAT
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -31,6 +33,17 @@ HEADER = {
 ROOT_DIR = Path(__file__).parent
 DB_PATH = DEFAULT_DB_PATH
 TXT_PATH = ROOT_DIR / 'db' / 'mcp_servers.txt'
+logger = logging.getLogger(__name__)
+SOURCE_REQUEST_TIMEOUT = (3, 10)
+
+
+class _NoAuth(AuthBase):
+    def __call__(self, request: PreparedRequest) -> PreparedRequest:
+        return request
+
+
+NO_AUTH = _NoAuth()
+
 
 # Scraping functions
 
@@ -48,39 +61,83 @@ def get_source1():
     repo_url = (
         "https://raw.githubusercontent.com/punkpeye/awesome-mcp-servers/refs/heads/main/README.md"
     )
-    response = requests.get(repo_url, headers=HEADER)
-    section = response.text.split("## Server Implementations", 1)[1]
-    section = section.split("## Frameworks", 1)[0]
+    response = requests.get(
+        repo_url,
+        headers=HEADER,
+        auth=NO_AUTH,
+        timeout=SOURCE_REQUEST_TIMEOUT,
+        allow_redirects=False,
+    )
+    response.raise_for_status()
+    section = _read_section(response.text, "## Server Implementations", "## Frameworks")
     lines = [clean_text(ln) for ln in section.splitlines() if ln.startswith("- ")]
-    return lines
-
-
-def get_source2():
-    repo_url = "https://raw.githubusercontent.com/metorial/mcp-containers/refs/heads/main/README.md"
-    response = requests.get(repo_url, headers=HEADER)
-    text = response.text
-    text = re.sub(r'<img[^>]*>', '', text)
-    text = re.sub(r'\*\*', '', text)
-    section = text.split("## Featured Servers", 1)[1]
-    section = section.split("# License", 1)[0].replace("## Available Servers", '')
-    lines = [clean_text(ln) for ln in section.split("\n\n") if ln.strip().startswith("- ")]
     return lines
 
 
 def get_source3():
     repo_url = "https://raw.githubusercontent.com/wong2/awesome-mcp-servers/refs/heads/main/README.md"
-    response = requests.get(repo_url, headers=HEADER)
-    section = response.text.split("## Official Servers", 1)[1]
-    section = section.split("## Clients", 1)[0].replace("## Community Servers", '')
+    response = requests.get(
+        repo_url,
+        headers=HEADER,
+        auth=NO_AUTH,
+        timeout=SOURCE_REQUEST_TIMEOUT,
+        allow_redirects=False,
+    )
+    response.raise_for_status()
+    section = _read_section(response.text, "## Official Servers", "## Clients")
+    section = section.replace("## Community Servers", '')
     lines = [clean_text(ln) for ln in section.splitlines() if ln.strip().startswith("- ")]
     return lines
 
 
 def get_all_sources():
-    s1 = get_source1()
-    s2 = get_source2()
-    s3 = get_source3()
-    return s1 + s2 + s3
+    lines = []
+    failures = []
+    for name, source in (
+        ("punkpeye", get_source1),
+        ("wong2", get_source3),
+    ):
+        try:
+            source_lines = source()
+            if not read_servers_from_lines(source_lines):
+                raise ValueError("source has no valid HTTP(S) catalogue entries")
+            lines.extend(source_lines)
+        except Exception as exc:
+            logger.warning("Skipping unavailable %s catalog source: %s", name, exc)
+            failures.append(exc)
+    if not lines:
+        raise RuntimeError("all catalog sources are unavailable or changed layout") from (
+            failures[-1] if failures else None
+        )
+    return lines
+
+
+def _read_section(text, start, end):
+    start_position = text.find(start)
+    if start_position < 0:
+        raise ValueError(f"catalog source is missing section {start!r}")
+    start_position += len(start)
+    end_position = text.find(end, start_position)
+    if end_position < 0:
+        raise ValueError(f"catalog source is missing section boundary {end!r}")
+    return text[start_position:end_position]
+
+
+def is_inert_http_url(url):
+    if not url or any(character.isspace() for character in url):
+        return False
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        return False
+    return (
+        parsed.scheme.lower() in {"http", "https"}
+        and bool(parsed.hostname)
+        and parsed.username is None
+        and parsed.password is None
+        and (port is None or 0 < port < 65536)
+    )
 
 # Database functions
 
@@ -111,59 +168,37 @@ def read_servers_from_txt(txt_path):
             if not match:
                 continue
             name, url, description = match.groups()
-            servers.append((name, description, url))
+            if is_inert_http_url(url):
+                servers.append((name, description, url))
     return servers
 
 
-def update_db(db_path, servers):
-    conn = sqlite3.connect(str(db_path))
-    c = conn.cursor()
-    for name, description, url in servers:
-        c.execute('SELECT 1 FROM servers WHERE url = ?', (url,))
-        if c.fetchone() is None:
-            try:
-                response = requests.get(url, headers=HEADER, timeout=10)
-                if response.status_code == 200:
-                    try:
-                        c.execute('''
-                            INSERT INTO servers (name, description, url)
-                            VALUES (?, ?, ?)
-                        ''', (name, description, url))
-                        print(f"Added: {name}, {url} to {DB_PATH}")
-                    except sqlite3.IntegrityError:
-                        print(f"Name conflict: {name}, {url}")
-                elif response.status_code == 404:
-                    # Remove without logging
-                    c.execute('DELETE FROM servers WHERE url = ?', (url,))
-                elif response.status_code == 403:
-                    print(f"Access denied for {url}: HTTP 403 Forbidden, Skipping as well. ")
-                else:
-                    print(f"Skipping {url}: HTTP {response.status_code}")
-            except Exception as e:
-                print(f"Error accessing {url}: {e}")
-    conn.commit()
-    conn.close()
+def read_servers_from_lines(lines):
+    """Parse the source markdown entries using the bundled catalog's format."""
+
+    servers = []
+    for line in lines:
+        normalized = clean_text(line.strip())
+        match = re.search(r"\[([^\]]+)\]\(([^)\s]+)\)", normalized)
+        if not match:
+            continue
+        description = re.search(r"\s+-\s+(.+)$", normalized[match.end() :])
+        url = match.group(2)
+        if description and is_inert_http_url(url):
+            servers.append((match.group(1), description.group(1).strip(), url))
+    return servers
 
 
-# Main workflow
 if __name__ == '__main__':
-    # 1. Scrape and write to text file
-    sources = get_all_sources()
-    with open(TXT_PATH, 'w', encoding='utf-8') as f:
-        f.write("\n".join(sources))
-    print(f"Scraped {len(sources)} server entries to {TXT_PATH}")
+    from catalog_refresh import refresh_catalog
 
-    # 2. Initialize DB
-    create_db_and_table(DB_PATH)
-
-    # 3. Clean up unreachable entries for prev database --> Moved to maintain.py
-
-    # 4. Read scraped entries and update DB
-    servers = read_servers_from_txt(TXT_PATH)
-    if servers:
-        update_db(DB_PATH, servers)
-    else:
-        print(f"No valid servers found in {TXT_PATH}")
-
-    clear_cache()
-    print("Finished scraping and database refresh. Offline index will reload on next query.")
+    parser = argparse.ArgumentParser(description="Refresh the MCP discovery catalogue")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="refresh now even if the catalogue is inside its normal freshness window",
+    )
+    args = parser.parse_args()
+    delay = refresh_catalog(force=args.force)
+    if delay:
+        logger.info("Catalogue refresh deferred; next attempt in %.0f seconds", delay)
