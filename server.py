@@ -4,84 +4,30 @@ import asyncio
 import json
 import os
 import re
-from typing import List, Literal, Any
-from typing import Tuple, Optional
-import os
-from pathlib import Path
+from typing import Any, List, Literal, Optional, Tuple
 
-from fastmcp import FastMCP
-from fastapi.responses import FileResponse, PlainTextResponse
-from starlette.requests import Request
 import requests
 from fastapi import HTTPException
+from fastapi.responses import FileResponse, PlainTextResponse
 from fastmcp import FastMCP
 from github import Github
-# LangChain RAG imports
-from langchain.schema import Document
-from langchain_community.vectorstores import FAISS
-from langchain_openai import OpenAIEmbeddings
+from starlette.requests import Request
 
-from scrape import INDEX_DIR, DB_PATH, HEADER
+from search_backend import search as search_catalog
+from scrape import HEADER
 
 DOCS_DIR = Path(__file__).parent / "docs"
 
-# If openai api key not present, run load_dotenv
-if not os.environ.get("OPENAI_API_KEY"):
-    try:
-        # try .env file
-        from dotenv import load_dotenv
+try:
+    from dotenv import load_dotenv
+except ImportError:  # pragma: no cover - optional dependency for local dev
+    load_dotenv = None
 
-        load_dotenv()
-    except Exception as e:
-        print(f"Failed to load .env file: {e}, no way to get an OPENAI_API_KEY")
+if load_dotenv is not None:
+    load_dotenv()
 
 token = os.getenv("GITHUB_TOKEN", None)
 gh = Github(token) if token else Github()
-# -----------------------------------------------------------------------------
-# 1. Global constants and vars
-# -----------------------------------------------------------------------------
-entries: List[dict] = []
-vector_store: FAISS
-
-# -----------------------------------------------------------------------------
-# 2. Create/Load Faiss db
-# -----------------------------------------------------------------------------
-# @on_event("startup")
-# Load FAISS index with metadata
-embeddings = OpenAIEmbeddings()
-if os.path.isdir(INDEX_DIR):
-    vector_store = FAISS.load_local(
-        INDEX_DIR,
-        embeddings,
-        allow_dangerous_deserialization=True
-    )
-
-else:  # Vector Database is empty, so we need to build the index
-    import sqlite3
-
-    # Load all rows from SQLite once
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute("SELECT name, description, url FROM servers")
-    rows = cursor.fetchall()
-    conn.close()
-    # Build in-memory list and corresponding Documents with metadata
-    docs = []
-    for name, description, url in rows:
-        entries.append({"name": name, "description": description, "url": url})
-        docs.append(Document(
-            page_content=description,
-            metadata={"name": name, "url": url}
-        ))
-    vector_store = FAISS.from_documents(docs, embeddings)
-    vector_store.save_local(INDEX_DIR)
-
-# perform a similarity search to ensure we can query the vector store
-try:
-    res = vector_store.similarity_search("weather", k=1)
-    print(f"Result: {res}.")
-except Exception as e:
-    raise HTTPException(status_code=500, detail=f"Failed to initialize vector store: {e}")
 
 # -----------------------------------------------------------------------------
 # 3. Initialize FastMCP, register tool
@@ -140,15 +86,13 @@ async def serve_any(request: Request):
 # END OF LANDING PAGE
 # -----------------------------------------------------------------------------
 
-def vector_store_search(query: str, top_k: int = 20) -> List[Document]:
-    """
-    Perform a similarity search over the vector store.
-    Returns the top_k entries most similar to `query`.
-    """
+def vector_store_search(query: str, top_k: int = 20) -> List[dict[str, object]]:
+    """Return catalogue matches using the offline search backend."""
+
     try:
-        matches = vector_store.similarity_search(query, k=top_k)
-        return matches
-    except Exception as e:
+        return search_catalog(query, top_k=top_k)
+    except Exception as exc:  # pragma: no cover - defensive logging
+        print(f"Search backend error: {exc}")
         return []
 
 
@@ -314,16 +258,14 @@ def quick_search(query: str,
     if not matches:
         raise HTTPException(status_code=404, detail="No results found")
 
-    results = []
-    for doc in matches:
-        md = doc.metadata or {}
-        results.append({
-            "name": md.get("name", ""),
-            "description": doc.page_content,
-            "url": md.get("url", "")
-        })
-
-    return results
+    return [
+        {
+            "name": match.get("name", ""),
+            "description": match.get("description", ""),
+            "url": match.get("url", ""),
+        }
+        for match in matches
+    ]
 
 
 def _parse_github_url(url: str) -> Optional[Tuple[str, str, Optional[str], Optional[str]]]:

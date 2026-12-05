@@ -1,16 +1,22 @@
-import requests
-import re
+from __future__ import annotations
+
 import os
+import re
 import sqlite3
-from typing import List
+from pathlib import Path
 
-from dotenv import load_dotenv
+import requests
 
-from langchain.schema import Document
-from langchain_openai import OpenAIEmbeddings
-from langchain_community.vectorstores import FAISS
+try:
+    from dotenv import load_dotenv
+except ImportError:  # pragma: no cover - optional helper for local dev
+    load_dotenv = None
 
-load_dotenv()
+from search_backend import clear_cache, DEFAULT_DB_PATH
+
+if load_dotenv is not None:
+    load_dotenv()
+
 GH_TOKEN = os.getenv("GITHUB_TOKEN")
 
 # Constants
@@ -22,13 +28,13 @@ HEADER = {
         "Chrome/58.0.3029.110 Safari/537.3"
     )
 }
-DB_PATH = 'db/server_list.db'
-TXT_PATH = 'db/mcp_servers.txt'
-INDEX_DIR = "db/faiss_index"
+ROOT_DIR = Path(__file__).parent
+DB_PATH = DEFAULT_DB_PATH
+TXT_PATH = ROOT_DIR / 'db' / 'mcp_servers.txt'
 
 # Scraping functions
 
-def clean_text(text: str) -> List[str]:
+def clean_text(text: str) -> str:
     """
     Remove tags, bold markdown, new lines, and common emoji ranges from the given text.
     """
@@ -79,7 +85,7 @@ def get_all_sources():
 # Database functions
 
 def create_db_and_table(db_path):
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(str(db_path))
     c = conn.cursor()
     c.execute('''
         CREATE TABLE IF NOT EXISTS servers (
@@ -110,7 +116,7 @@ def read_servers_from_txt(txt_path):
 
 
 def update_db(db_path, servers):
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(str(db_path))
     c = conn.cursor()
     for name, description, url in servers:
         c.execute('SELECT 1 FROM servers WHERE url = ?', (url,))
@@ -139,19 +145,6 @@ def update_db(db_path, servers):
     conn.close()
 
 
-def generate_embeddings(db_path):
-    conn = sqlite3.connect(db_path)
-    c = conn.cursor()
-    c.execute('SELECT name, description, url FROM servers')
-    rows = c.fetchall()
-    conn.close()
-
-    docs = [Document(page_content=desc, metadata={"name": name, "url": url}) for name, desc, url in rows]
-    embeddings = OpenAIEmbeddings()
-    vector_store = FAISS.from_documents(docs, embeddings)
-    vector_store.save_local(INDEX_DIR)
-    return vector_store
-
 # Main workflow
 if __name__ == '__main__':
     # 1. Scrape and write to text file
@@ -172,6 +165,5 @@ if __name__ == '__main__':
     else:
         print(f"No valid servers found in {TXT_PATH}")
 
-    # 5. Generate and save embeddings
-    generate_embeddings(DB_PATH)
-    print("Finished scraping, DB update, and embedding generation.")
+    clear_cache()
+    print("Finished scraping and database refresh. Offline index will reload on next query.")

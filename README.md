@@ -3,7 +3,10 @@
 
 We aim at providing only this MCP server. Then you can leave all the rest (searching servers, selecting servers, configuring servers, etc) all to this MCP server.
 
-No need to run setup commands, no need to acquire api keys. Just need to modify one file.
+> **Fork note:** this branch removes the upstream OpenAI/FAISS dependency.
+> Everything runs against the bundled SQLite catalogue, so there are no API keys
+> required for discovery. (Providing a `GITHUB_TOKEN` is still recommended for
+> higher rate limits when scraping catalogues.)
 
 
 
@@ -59,10 +62,10 @@ If you are already using other servers, the json file should look like this
 
 ### (Option 2) Local Setup with STDIO
 ```
-git clone https://github.com/particlefuture/MCPDiscovery.git
-cd MCPDiscovery
+git clone https://github.com/Dub1n/stelae-1mcpserver.git
+cd stelae-1mcpserver
 uv sync
-uv run server.py
+uv run server.py --local
 ```
 Unfortunately, up to the time this md file is updated, claude only allows stdio. So you'd have to modify `server.py` to use STDIO. Find the main block in `server.py`, comment out the "Streamable HTTP server BLOCK" and uncomment the "Standard I/O server BLOCK". Final code should look like this
 ```python
@@ -152,8 +155,27 @@ How Has This Been Tested?
 > Tested with Claude and Cursor with both remote endpoint and local stdio. Tested the demo for 10 times. 
 
 
+## Offline fork differences
+
+- Replaced the FAISS/OpenAI embedding pipeline with a deterministic lexical
+  scorer (`search_backend.py`).
+- Dropped heavyweight dependencies (`langchain`, `faiss-cpu`, `openai`,
+  `google-auth`, etc.).
+- `scrape.py` now updates only the SQLite catalogue and invalidates the
+  in-process cache; there is no embedding generation step.
+- The server still loads `.env` if present but no longer requires
+  `OPENAI_API_KEY`.
+
+### Local testing
+
+Run the unit tests with:
+
+```
+uv run --with pytest python -m pytest
+```
+
+
 
 
 # Trouble shooting
 - If using venv, ModuleNotFoundError even after installing the module -> delete venv and create a new venv. 
-
